@@ -96,13 +96,14 @@
   <button class="item" id="mWav">💾 오늘 녹음 wav로 저장</button>
   <button class="item" id="mPieces">🎧 오늘 녹음 조각 <span class="r" id="mPiecesN"></span></button>
   <button class="item" id="mDays">📅 지난 날짜</button>
-  <div class="muted" style="margin-top:1rem">v3</div>
+  <div class="muted" style="margin-top:1rem">앱 내장판 v4 · 합치기 복구 포함</div>
 </div>
 
 <!-- 하루 조각 목록 -->
 <div class="sheet" id="daySheet">
   <div class="sheetHead"><h2 id="dayTitle"></h2><button class="x" data-close>✕</button></div>
   <button class="big primary" id="dayShareBtn">📤 합쳐서 공유</button>
+  <button class="big plain" id="daySaveBtn">💾 합쳐서 파일로 저장</button>
   <div id="dayList"></div>
   <button class="big danger" id="dayDeleteAll" style="margin-top:1rem">이 날 녹음 전부 삭제</button>
 </div>
@@ -232,12 +233,14 @@ function startPiece() {
   const mime = pickMime();
   const r = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
   const p = { id: "p" + Date.now() + Math.random().toString(36).slice(2, 6), day: dayKey(Date.now()), startedAt: Date.now(), durMs: 0, mime: r.mimeType || mime || "audio/webm", blob: null, done: false };
-  let seq = 0; const writes = [];
+  let seq = 0; const writes = []; let chain = Promise.resolve();
   r.ondataavailable = e => {
     if (!e.data || !e.data.size) return;
     const c = { pieceId: p.id, seq: seq++, blob: e.data };
     p.durMs = Date.now() - p.startedAt;
-    writes.push(putChunk(c).then(() => putPiece({ ...p, blob: null })).catch(err => console.warn(err)));
+    // 쓰기를 한 줄로 세워서, 늦게 도착한 저장이 완성된 조각을 덮지 않게 함
+    chain = chain.then(() => putChunk(c)).then(() => putPiece({ ...p, blob: null })).catch(err => console.warn(err));
+    writes.push(chain);
   };
   r._piece = p; r._writes = writes;
   r.start(SLICE_MS);
@@ -262,6 +265,8 @@ async function finalizePiece(id, durMs) {
   if (!cs.length) { await delPiece(id); return; }
   p.blob = new Blob(cs.map(c => c.blob), { type: p.mime });
   if (durMs) p.durMs = durMs;
+  // 잘못 눌러 생긴 빈 조각은 버림 (이런 조각 하나가 합치기 전체를 막았음)
+  if (p.blob.size < 2048 || (p.durMs && p.durMs < 400)) { await delPiece(id); await delMerged(p.day); return; }
   p.done = true;
   await putPiece(p); await delChunks(id); await delMerged(p.day);
 }
@@ -353,15 +358,28 @@ async function showDay(day) {
     const row = document.createElement("div"); row.className = "row";
     row.innerHTML = '<div class="t"><b>' + (i + 1) + '. ' + fmt(p.durMs) + '</b><span>' + clock(p.startedAt) + ' 시작</span></div>' +
       '<button class="ib" data-play="' + p.id + '" aria-label="듣기">▶</button><button class="ib" data-more aria-label="더보기">⋮</button>' +
-      '<div class="more"><button data-del="' + p.id + '">🗑 이 조각 삭제</button></div>';
+      '<div class="more"><button data-dl="' + p.id + '" style="border-color:var(--line);color:var(--ink)">💾 이 조각 저장</button><button data-del="' + p.id + '">🗑 이 조각 삭제</button></div>';
     box.appendChild(row);
   });
-  $("dayShareBtn").disabled = !list.length; $("dayDeleteAll").style.display = list.length ? "" : "none";
+  $("dayShareBtn").disabled = !list.length; $("daySaveBtn").disabled = !list.length; $("dayDeleteAll").style.display = list.length ? "" : "none";
   openSheet("daySheet");
 }
 $("dayList").addEventListener("click", async e => {
-  const pb = e.target.closest("[data-play]"), db_ = e.target.closest("[data-del]"), mb = e.target.closest("[data-more]");
+  const pb = e.target.closest("[data-play]"), db_ = e.target.closest("[data-del]"), mb = e.target.closest("[data-more]"), dl = e.target.closest("[data-dl]");
   if (mb) { mb.closest(".row").classList.toggle("open"); return; }
+  if (dl) {
+    const p = await getPiece(dl.dataset.dl); if (!p || !p.blob) return;
+    const ext = /mp4/.test(p.mime || "") ? ".m4a" : ".webm";
+    const name = "shadowing_" + p.day + "_" + clock(p.startedAt).replace(":", "") + ext;
+    const file = new File([p.blob], name, { type: p.blob.type || p.mime || "application/octet-stream" });
+    if (await deliverToParent(file)) {
+      toast("위쪽에 저장 버튼을 띄웠어. 눌러서 조각을 저장해줘.", 6000);
+    } else {
+      downloadBlob(file);
+      toast("조각을 파일로 저장했어.");
+    }
+    return;
+  }
   if (pb) {
     const playing = pb.textContent === "⏸"; stopPreview(); if (playing) return;
     const p = await getPiece(pb.dataset.play); if (!p || !p.blob) return;
@@ -382,6 +400,7 @@ $("dayDeleteAll").addEventListener("click", async () => {
   await delMerged(viewDay); await refreshToday(); showDay(viewDay);
 });
 $("dayShareBtn").addEventListener("click", () => startMerge(viewDay));
+$("daySaveBtn").addEventListener("click", () => startMerge(viewDay, { autoSave: true }));
 
 /* 지난 날짜 */
 async function showDays() {
@@ -412,14 +431,87 @@ async function canAac() {
   try { return typeof AudioEncoder !== "undefined" && (await AudioEncoder.isConfigSupported({ codec: "mp4a.40.2", sampleRate: AAC_RATE, numberOfChannels: 1, bitrate: 64000 })).supported; }
   catch (e) { return false; }
 }
-async function decodeMono(blob, rate) {
-  const ab = await blob.arrayBuffer();
-  const ctx = new OfflineAudioContext(1, 1, rate);
-  const buf = await ctx.decodeAudioData(ab);
-  if (buf.numberOfChannels === 1) return buf.getChannelData(0);
-  const out = new Float32Array(buf.length), n = buf.numberOfChannels;
-  for (let c = 0; c < n; c++) { const d = buf.getChannelData(c); for (let i = 0; i < d.length; i++) out[i] += d[i] / n; }
+async function bufferToMonoRate(buf, rate) {
+  if (buf.sampleRate === rate && buf.numberOfChannels === 1) return buf.getChannelData(0).slice();
+  const len = Math.max(1, Math.round(buf.duration * rate));
+  const ctx = new OfflineAudioContext(1, len, rate);
+  const src = ctx.createBufferSource(); src.buffer = buf;
+  src.connect(ctx.destination); src.start();
+  const out = await ctx.startRendering();
+  return out.getChannelData(0).slice();
+}
+function stretchPcm(pcm, factor) {
+  const out = new Float32Array(Math.max(1, Math.round(pcm.length * factor)));
+  for (let i = 0; i < out.length; i++) {
+    const x = i / factor, j = Math.floor(x), f = x - j;
+    const a = pcm[j] || 0, b = pcm[j + 1] !== undefined ? pcm[j + 1] : a;
+    out[i] = a + (b - a) * f;
+  }
   return out;
+}
+/* decodeAudioData가 거부하는 조각(갑자기 꺼져서 잘린 파일 등)은
+   재생은 되는 경우가 많아서, 재생하면서 다시 녹음해 살린다. */
+async function salvageByPlayback(blob, rate, hooks) {
+  const url = URL.createObjectURL(blob);
+  const audio = new Audio(); audio.src = url; audio.preload = "auto";
+  try {
+    await new Promise((res, rej) => {
+      const t = setTimeout(() => rej(new Error("재생 준비 시간 초과")), 15000);
+      audio.onloadedmetadata = () => { clearTimeout(t); res(); };
+      audio.onerror = () => { clearTimeout(t); rej(new Error("재생도 안 돼")); };
+    });
+    const dur = audio.duration;
+    if (!isFinite(dur) || dur <= 0) throw new Error("길이를 알 수 없어");
+    const AC = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AC();
+    try { await ctx.resume(); } catch (e) {}
+    const srcNode = ctx.createMediaElementSource(audio);
+    const dest = ctx.createMediaStreamDestination();
+    srcNode.connect(dest);   // 스피커로는 내보내지 않음
+    const mime = pickMime();
+    const r = mime ? new MediaRecorder(dest.stream, { mimeType: mime }) : new MediaRecorder(dest.stream);
+    const chunks = [];
+    r.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+    const stopped = new Promise(res => { r.onstop = res; });
+    const SPEED = 2;
+    audio.playbackRate = SPEED;
+    if ("preservesPitch" in audio) audio.preservesPitch = false;
+    r.start(1000);
+    await audio.play();
+    await new Promise((res, rej) => {
+      const t0 = Date.now(), limit = dur / SPEED * 1000 + 20000;
+      const iv = setInterval(() => {
+        if (hooks && hooks.progress) hooks.progress(Math.min(1, audio.currentTime / dur));
+        if (audio.ended || Date.now() - t0 > limit) { clearInterval(iv); res(); }
+      }, 250);
+      audio.onerror = () => { clearInterval(iv); rej(new Error("재생 중 문제")); };
+    });
+    try { r.stop(); } catch (e) {}
+    await stopped;
+    try { await ctx.close(); } catch (e) {}
+    if (!chunks.length) throw new Error("살린 소리가 비어 있어");
+    const salvaged = new Blob(chunks, { type: r.mimeType || mime || "audio/webm" });
+    const octx = new OfflineAudioContext(1, 1, rate);
+    const buf = await octx.decodeAudioData(await salvaged.arrayBuffer());
+    const mono = await bufferToMonoRate(buf, rate);
+    return stretchPcm(mono, SPEED);   // 2배속 캡처를 원래 속도로 되돌림
+  } finally { URL.revokeObjectURL(url); }
+}
+async function decodeMono(blob, rate, hooks) {
+  const ab = await blob.arrayBuffer();
+  const rates = [rate, 48000, 16000].filter((v, i, a) => a.indexOf(v) === i);
+  let lastErr = null;
+  for (const r of rates) {
+    try {
+      const ctx = new OfflineAudioContext(1, 1, r);
+      const buf = await ctx.decodeAudioData(ab.slice(0));
+      return await bufferToMonoRate(buf, rate);
+    } catch (e) { lastErr = e; }
+  }
+  if (hooks && hooks.salvage) hooks.salvage();
+  try { return await salvageByPlayback(blob, rate, hooks); }
+  catch (e) { lastErr = e; }
+  throw lastErr || new Error("소리를 읽을 수 없어");
 }
 
 /* ---- MP4(m4a) 상자 만들기: AAC 프레임들을 m4a 파일로 포장 ---- */
@@ -482,12 +574,13 @@ function wavHeader(dataBytes, rate) {
 }
 function toPcm16(f) { const o = new Int16Array(f.length); for (let i = 0; i < f.length; i++) { const s = Math.max(-1, Math.min(1, f[i])); o[i] = s < 0 ? s * 0x8000 : s * 0x7fff; } return o; }
 
-let mergedFile = null, mergedUrl = null, certAudio = null, merging = false;
+let mergedFile = null, mergedUrl = null, certAudio = null, merging = false, pendingAutoSave = false;
 function setProgress(p) { document.querySelector("#progress i").style.width = Math.round(p * 100) + "%"; }
 
 async function startMerge(day, opts) {
   const wav = !!(opts && opts.wav);
   if (merging) return;
+  pendingAutoSave = !!(opts && opts.autoSave);
   if (recording && day === dayKey(Date.now())) await stopRecording();
   const list = (await piecesOfDay(day)).filter(p => p.done && p.blob);
   stopCertAudio(); mergedFile = null;
@@ -506,9 +599,11 @@ async function startMerge(day, opts) {
   merging = true;
   $("certMsg").textContent = "합치는 중… 화면을 켜 둬";
   try {
-    const out = (!wav && await canAac()) ? await mergeAac(list) : await mergeWav(list);
+    const skipped = [];
+    const out = (!wav && await canAac()) ? await mergeAac(list, skipped) : await mergeWav(list, skipped);
+    if (!out.durMs) throw new Error("읽을 수 있는 조각이 하나도 없어. 조각 목록에서 하나씩 들어봐 줘.");
     const name = "shadowing_" + day + "_" + fileDur(out.durMs) + out.ext;
-    const m = { day, sig, blob: out.blob, name, durMs: out.durMs };
+    const m = { day, sig, blob: out.blob, name, durMs: out.durMs, skipped: skipped.map(p => ({ startedAt: p.startedAt, durMs: p.durMs })) };
     await putMerged(m);
     showMerged(m);
   } catch (e) {
@@ -516,7 +611,7 @@ async function startMerge(day, opts) {
     $("certMsg").textContent = "합치다가 문제가 생겼어: " + (e && e.message || e);
   } finally { merging = false; }
 }
-async function mergeAac(list) {
+async function mergeAac(list, skipped) {
   const frames = []; let asc = null, err = null, total = 0;
   const enc = new AudioEncoder({
     output: (chunk, meta) => {
@@ -528,7 +623,18 @@ async function mergeAac(list) {
   enc.configure({ codec: "mp4a.40.2", sampleRate: AAC_RATE, numberOfChannels: 1, bitrate: 64000 });
   let ts = 0;
   for (let i = 0; i < list.length; i++) {
-    const pcm = await decodeMono(list[i].blob, AAC_RATE);
+    let pcm;
+    try {
+      pcm = await decodeMono(list[i].blob, AAC_RATE, {
+        salvage: () => { $("certMsg").textContent = (i + 1) + "번째 조각이 깨져 있어서 재생으로 살리는 중… 화면을 켜 둬"; },
+        progress: p => setProgress((i + p) / list.length * 0.95)
+      });
+    } catch (e) {
+      skipped.push(list[i]);
+      $("certMsg").textContent = (i + 1) + "번째 조각은 읽을 수 없어서 빼고 합치는 중…";
+      setProgress((i + 1) / list.length * 0.95);
+      continue;
+    }
     const step = AAC_RATE; // 1초씩 넣기
     for (let o = 0; o < pcm.length; o += step) {
       const part = pcm.subarray(o, Math.min(pcm.length, o + step));
@@ -548,10 +654,22 @@ async function mergeAac(list) {
   setProgress(1);
   return { blob, durMs: total * 1000 / AAC_RATE, ext: ".m4a" };
 }
-async function mergeWav(list) {
+async function mergeWav(list, skipped) {
   const parts = []; let bytes = 0, total = 0;
   for (let i = 0; i < list.length; i++) {
-    const pcm = toPcm16(await decodeMono(list[i].blob, WAV_RATE));
+    let raw;
+    try {
+      raw = await decodeMono(list[i].blob, WAV_RATE, {
+        salvage: () => { $("certMsg").textContent = (i + 1) + "번째 조각이 깨져 있어서 재생으로 살리는 중… 화면을 켜 둬"; },
+        progress: p => setProgress((i + p) / list.length)
+      });
+    } catch (e) {
+      skipped.push(list[i]);
+      $("certMsg").textContent = (i + 1) + "번째 조각은 읽을 수 없어서 빼고 합치는 중…";
+      setProgress((i + 1) / list.length);
+      continue;
+    }
+    const pcm = toPcm16(raw);
     parts.push(pcm); bytes += pcm.byteLength; total += pcm.length;
     setProgress((i + 1) / list.length);
     await new Promise(r => setTimeout(r, 0));
@@ -563,8 +681,16 @@ function showMerged(m) {
   $("certTotal").textContent = fmt(m.durMs);
   setProgress(1); $("progress").style.display = "none";
   const mb = (m.blob.size / 1048576).toFixed(1);
-  $("certMsg").textContent = "✅ 파일 1개 완성 · " + mb + "MB";
+  let msg = "✅ 파일 1개 완성 · " + mb + "MB";
+  if (m.skipped && m.skipped.length) {
+    msg += "\n⚠️ " + m.skipped.length + "개 조각은 읽을 수 없어서 빼고 합쳤어: " +
+      m.skipped.map(p => clock(p.startedAt) + " 시작 " + fmt(p.durMs)).join(", ") +
+      ". 조각 목록에서 들어보고, 필요 없으면 지워줘.";
+    $("certMsg").style.whiteSpace = "pre-line";
+  }
+  $("certMsg").textContent = msg;
   ["certShare", "certPlay", "certSave"].forEach(id => $(id).disabled = false);
+  if (pendingAutoSave) { pendingAutoSave = false; saveFile(); }
 }
 function stopCertAudio() { if (certAudio) { try { certAudio.pause(); } catch (e) {} certAudio = null; } if (mergedUrl) { URL.revokeObjectURL(mergedUrl); mergedUrl = null; } $("certPlay").textContent = "▶ 들어보기"; }
 $("certPlay").addEventListener("click", () => {
@@ -574,10 +700,39 @@ $("certPlay").addEventListener("click", () => {
   certAudio.onended = stopCertAudio; $("certPlay").textContent = "⏸ 멈춤";
   certAudio.play().catch(() => { stopCertAudio(); toast("재생이 안 돼."); });
 });
-function saveFile() {
-  const u = URL.createObjectURL(mergedFile), a = document.createElement("a");
-  a.href = u; a.download = mergedFile.name; document.body.appendChild(a); a.click(); a.remove();
+/* 앱(HTML 두 개 띄우기) 안에 끼워져 있을 때는 이 안에서의 파일 저장이
+   밖으로 나가지 못해서(안내만 뜨고 다운로드 폴더에 파일이 없음),
+   파일 자체를 부모 앱으로 넘겨 부모가 저장 버튼을 띄우게 한다.
+   혼자 열린 파일(크롬 등)에서는 평소처럼 공유/저장한다. */
+const EMBEDDED = window.parent !== window;
+function parentOrigin() {
+  try { return new URL(document.referrer).origin; } catch (e) { return "*"; }
+}
+async function deliverToParent(file) {
+  if (!EMBEDDED) return false;
+  try {
+    const buffer = await file.arrayBuffer();
+    window.parent.postMessage(
+      { type: "shadow-recording-file", name: file.name, mime: file.type || "application/octet-stream", buffer },
+      parentOrigin(),
+      [buffer]
+    );
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+function downloadBlob(file) {
+  const u = URL.createObjectURL(file), a = document.createElement("a");
+  a.href = u; a.download = file.name; document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(u), 60000);
+}
+async function saveFile() {
+  if (await deliverToParent(mergedFile)) {
+    toast("위쪽에 저장 버튼을 띄웠어. 눌러서 파일로 저장해줘.", 6000);
+    return;
+  }
+  downloadBlob(mergedFile);
 }
 $("certSave").addEventListener("click", () => { if (mergedFile) saveFile(); });
 $("certShare").addEventListener("click", async () => {
@@ -595,8 +750,12 @@ $("certShare").addEventListener("click", async () => {
       reason = (e && e.name ? e.name : "오류") + (e && e.message ? ": " + e.message : "");
     }
   }
-  toast("공유가 안 돼서 파일로 저장할게. (" + reason + ")", 6000);
-  saveFile();
+  if (await deliverToParent(mergedFile)) {
+    toast("공유가 안 돼서 파일로 저장할게. 위쪽 저장 버튼을 눌러줘. (" + reason + ")", 6000);
+  } else {
+    toast("공유가 안 돼서 파일로 저장할게. (" + reason + ")", 6000);
+    downloadBlob(mergedFile);
+  }
 });
 document.querySelectorAll("#certSheet [data-close]").forEach(b => b.addEventListener("click", stopCertAudio));
 
